@@ -300,7 +300,9 @@ export async function createFakeRelayV2(options: FakeRelayV2Options) {
       });
     });
   });
-  server.listen(0, "127.0.0.1");
+  // Fork-side (@zcode/mobile harness): bind all interfaces so a real phone on the LAN
+  // can reach the fake relay during Phase 0d. Upstream binds 127.0.0.1 for tests only.
+  server.listen(0);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing relay address");
