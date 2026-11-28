@@ -45,6 +45,9 @@ export interface FakeRelayV2Target {
 export interface FakeRelayV2Options {
   users: Readonly<Record<string, string>>;
   now?: () => number;
+  // Fork-side (@zcode/mobile harness): allow a fixed port so LAN clients (phones) can
+  // be pointed at a stable address. Upstream always uses an ephemeral port.
+  port?: number;
   onHttp?: (call: FakeRelayV2HttpCall) => FakeRelayV2HttpAction | void;
   onMessage?: (message: FakeRelayV2Message) => FakeRelayV2MessageAction | void;
 }
@@ -300,9 +303,10 @@ export async function createFakeRelayV2(options: FakeRelayV2Options) {
       });
     });
   });
-  // Fork-side (@zcode/mobile harness): bind all interfaces so a real phone on the LAN
-  // can reach the fake relay during Phase 0d. Upstream binds 127.0.0.1 for tests only.
-  server.listen(0);
+  // Fork-side (@zcode/mobile harness): bind all interfaces so a real phone can reach
+  // the fake relay through a tunnel; optional fixed port for stable addresses.
+  // Upstream binds 127.0.0.1 on an ephemeral port for tests only.
+  server.listen(options.port ?? 0);
   await once(server, "listening");
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing relay address");

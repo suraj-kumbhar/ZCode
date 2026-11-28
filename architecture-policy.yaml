@@ -682,6 +682,8 @@ modules:
       - apps/mobile/src/web-remote-control
       - apps/mobile/src/auth
       - apps/mobile/src/app
+      - apps/mobile/harness
+      - apps/mobile/metro.config.js
     managed: true
     requires:
       - client
