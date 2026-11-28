@@ -678,6 +678,8 @@ modules:
   - id: web-remote-control
     roots:
       - packages/web/src/web-remote-control
+      # Fork-side (@zcode/mobile): the same module ported into the native app.
+      - apps/mobile/src/web-remote-control
     managed: true
     requires:
       - client
