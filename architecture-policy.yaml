@@ -680,6 +680,8 @@ modules:
       - packages/web/src/web-remote-control
       # Fork-side (@zcode/mobile): the same module ported into the native app.
       - apps/mobile/src/web-remote-control
+      - apps/mobile/src/auth
+      - apps/mobile/src/app
     managed: true
     requires:
       - client
