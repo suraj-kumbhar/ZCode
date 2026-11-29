@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import { Link } from "expo-router";
 import { WebRemoteControlTerminalTransport } from "#src/web-remote-control/adapters/webRemoteControlTransport.js";
 
 // Phase 0d part 2 harness: this phone pairs as the TERMINAL role against a reachable
@@ -93,6 +94,11 @@ export default function Index() {
       <Pressable style={styles.button} onPress={connect}>
         <Text style={styles.buttonText}>Connect as terminal</Text>
       </Pressable>
+      <Link href="/prod" asChild>
+        <Pressable style={styles.linkButton}>
+          <Text style={styles.buttonText}>Production pairing (real desktop) →</Text>
+        </Pressable>
+      </Link>
       <ScrollView style={styles.logBox}>
         {log.map((line, index) => (
           <Text key={`${index}-${line.slice(0, 12)}`} style={styles.logLine}>
@@ -122,6 +128,13 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingVertical: 12,
     alignItems: "center",
+  },
+  linkButton: {
+    backgroundColor: "#0ea5e9",
+    borderRadius: 8,
+    paddingVertical: 12,
+    alignItems: "center",
+    marginBottom: 10,
   },
   buttonText: { color: "#ffffff", fontSize: 14, fontWeight: "600" },
   logBox: { flex: 1, marginTop: 12 },
