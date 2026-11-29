@@ -1,12 +1,15 @@
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
-import { WebRemoteControlTerminalTransport } from "#src/web-remote-control/adapters/webRemoteControlTransport.js";
+import { Link } from "expo-router";
+import {
+  WebRemoteControlTerminalTransport,
+} from "#src/web-remote-control/adapters/webRemoteControlTransport.js";
+import { createWebRemoteControlAppPayloadRequester } from "#src/web-remote-control/adapters/payloadRequester.js";
+import type { WebRemoteControlAppPayload } from "@zcode/shared";
 
-// Phase 1 step 1: pair with the REAL ZCode Desktop through the production relay
-// (wss://zcode.z.ai). Auth: paste one-or-more JWT candidates (the whole console
-// block is fine — one per line); the app extracts the three-segment JWT from each
-// line and tries them until the relay accepts one.
+// Phase 1 step 2: pair with the REAL ZCode Desktop through the production relay,
+// then bootstrap the session and list workspaces/tasks.
 
 type DeviceRow = {
   device_sid: string;
@@ -41,51 +44,139 @@ function extractJwt(raw: string): string | null {
   return match ? match[0] : null;
 }
 
+function makeId(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+}
+
 export default function ProductionPairing() {
   const [jwtBlob, setJwtBlob] = useState("");
   const [restBase, setRestBase] = useState("https://zcode.z.ai");
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [log, setLog] = useState<string[]>([]);
   const [pairedWith, setPairedWith] = useState<string | null>(null);
+  const [session, setSession] = useState<{ bootstrap: any; workspaces: any } | null>(null);
   const transportRef = useRef<WebRemoteControlTerminalTransport | null>(null);
+  const requesterRef = useRef<ReturnType<typeof createWebRemoteControlAppPayloadRequester> | null>(
+    null,
+  );
+  const sessionStartedRef = useRef(false);
   const workingJwtRef = useRef<string | null>(null);
 
-  const append = (line: string) => setLog((prev) => [...prev.slice(-80), line]);
+  const append = (line: string) => setLog((prev) => [...prev.slice(-100), line]);
+
+  const handlePayload = (payload: WebRemoteControlAppPayload) => {
+    requesterRef.current?.acceptPayload(payload);
+    if ((payload as any).zcode_type === "workspace-list-updated") {
+      setSession((prev) => (prev ? { ...prev, workspaces: (payload as any).result } : prev));
+    }
+    const type = (payload as any).zcode_type;
+    if (type && type !== "rpc-frame" && type !== "mobile-task-view-update") {
+      append("payload: " + type);
+    }
+  };
+
+  const startSession = async (sid: string) => {
+    if (sessionStartedRef.current) return;
+    sessionStartedRef.current = true;
+    const transport = transportRef.current;
+    if (!transport) return;
+    const base = restBase.trim().replace(/\/+$/, "");
+    const jwt = workingJwtRef.current ?? "";
+
+    const requester = createWebRemoteControlAppPayloadRequester({
+      sendPayload: (payload) => transport.sendPayload(payload),
+    });
+    requesterRef.current = requester;
+
+    const recovery = async <T,>(request: () => Promise<T>): Promise<T> => {
+      try {
+        return await request();
+      } catch (error: any) {
+        if (error?.reason === "relay-unavailable") {
+          append("relay unavailable — restarting transport");
+          transport.start();
+          await new Promise((r) => setTimeout(r, 1500));
+          return request();
+        }
+        throw error;
+      }
+    };
+
+    // 1. bootstrap-request → bootstrap-response
+    const bootId = makeId("boot");
+    append("bootstrap-request sent");
+    let boot: any = null;
+    try {
+      boot = await recovery(() =>
+        requester.requestAppPayload<any>(
+          {
+            zcode_type: "bootstrap-request",
+            requestId: bootId,
+            terminalClientSessionId: makeId("tcs"),
+          } as any,
+          ((p: any) => p.zcode_type === "bootstrap-response" && p.requestId === bootId) as any,
+          { timeoutMs: 15_000 },
+        ),
+      );
+    } catch (error: any) {
+      append("bootstrap failed: " + JSON.stringify(error?.reason ?? String(error)));
+      sessionStartedRef.current = false;
+      return;
+    }
+    if (!boot?.success) {
+      append("bootstrap not successful");
+      sessionStartedRef.current = false;
+      return;
+    }
+    setSession({ bootstrap: boot.result, workspaces: null });
+    append("bootstrap OK — requesting workspace list");
+
+    // 2. workspace-list-request → workspace-list-response
+    const listId = makeId("ws");
+    let list: any = null;
+    try {
+      list = await recovery(() =>
+        requester.requestAppPayload<any>(
+          { zcode_type: "workspace-list-request", requestId: listId } as any,
+          ((p: any) => p.zcode_type === "workspace-list-response" && p.requestId === listId) as any,
+          { timeoutMs: 15_000 },
+        ),
+      );
+    } catch (error: any) {
+      append("workspace list failed: " + JSON.stringify(error?.reason ?? String(error)));
+      return;
+    }
+    if (list?.success) {
+      setSession((prev) => ({ bootstrap: prev?.bootstrap ?? null, workspaces: list.result }));
+      append("workspace list OK — see Workspaces section");
+    }
+    void sid;
+    void jwt;
+  };
 
   const loadDevices = async () => {
     const base = restBase.trim().replace(/\/+$/, "");
-    const candidates = [
-      ...new Set(
-        jwtBlob
-          .split(/\n+/)
-          .map((line) => extractJwt(line) ?? "")
-          .filter(Boolean),
-      ),
-    ];
-    if (candidates.length === 0) {
-      append("!! no JWT candidates found — paste the console block (one value per line)");
+    const token = extractJwt(jwtBlob) ?? "";
+    if (!token) {
+      append("!! no valid JWT (three eyJ-segments) found in the paste — re-copy it");
       return;
     }
-    append("candidates: " + candidates.length);
-    for (let i = 0; i < candidates.length; i++) {
-      const candidate = candidates[i];
-      append(`candidate ${i + 1}/${candidates.length} (len ${candidate.length}) → GET device`);
-      try {
-        const { status, text, json } = await callApi(base, candidate, "/api/v1/remote/device");
-        if (status === 200) {
-          workingJwtRef.current = candidate;
-          const list = (json?.data ?? []) as DeviceRow[];
-          setDevices(list);
-          append(`✓ WORKING TOKEN = candidate ${i + 1}`);
-          append(`devices: ${list.length} (${list.filter((d) => d.online).length} online)`);
-          return;
-        }
-        append(`candidate ${i + 1}: status ${status} body ${text.slice(0, 60) || "(empty)"}`);
-      } catch (error) {
-        append(`candidate ${i + 1}: NETWORK ERROR ${String(error)}`);
+    workingJwtRef.current = token;
+    append("token length: " + token.length + " (cleaned)");
+    append("GET " + base + "/api/v1/remote/device");
+    try {
+      const { status, text, json } = await callApi(base, token, "/api/v1/remote/device");
+      append("status: " + status + " body: " + (text.slice(0, 160) || "(empty)"));
+      if (status !== 200) {
+        append("!! " + (status === 401 ? "token rejected — re-grab it with the console hook + CLICK a device in the page first" : "unexpected status"));
+        return;
       }
+      const list = (json?.data ?? []) as DeviceRow[];
+      setDevices(list);
+      append(`devices: ${list.length} (${list.filter((d) => d.online).length} online)`);
+    } catch (error) {
+      append("NETWORK ERROR: " + String(error));
     }
-    append("!! all candidates rejected — grab a fresh block from a logged-in page");
   };
 
   const pair = async (device: DeviceRow) => {
@@ -98,6 +189,8 @@ export default function ProductionPairing() {
       return;
     }
     setPairedWith(null);
+    setSession(null);
+    sessionStartedRef.current = false;
     append(`pairing with ${sid} (${device.meta?.name ?? device.meta?.platform ?? "desktop"})`);
     try {
       const transport = new WebRemoteControlTerminalTransport({
@@ -116,9 +209,12 @@ export default function ProductionPairing() {
         appVersion: "zmobile-phase1",
         onStateChange: (state) => {
           append("state: " + state);
-          if (state === "paired") setPairedWith(sid);
+          if (state === "paired") {
+            setPairedWith(sid);
+            void startSession(sid);
+          }
         },
-        onPayload: (payload) => append("payload: " + JSON.stringify(payload).slice(0, 110)),
+        onPayload: handlePayload,
         onFailure: (failure) => append("failure: " + JSON.stringify(failure)),
         onError: (error) => append("error: " + error.message),
         reloadPage: () => {},
@@ -131,21 +227,18 @@ export default function ProductionPairing() {
   };
 
   return (
-    <View style={styles.container}>
+    <ScrollView style={styles.scroll} contentContainerStyle={styles.container}>
       <StatusBar style="light" />
       <Text style={styles.title}>ZMobile · Production</Text>
-      <Text style={styles.hint}>
-        Paste ALL JWT candidates (multi-line ok) — the app finds the working one.
-      </Text>
       <TextInput
-        style={[styles.input, styles.multiline]}
+        style={styles.input}
         value={jwtBlob}
         onChangeText={setJwtBlob}
-        placeholder="eyJ… candidates, one per line"
+        placeholder="account JWT (Bearer token)"
         placeholderTextColor="#5f6368"
+        secureTextEntry
         autoCapitalize="none"
         autoCorrect={false}
-        multiline
       />
       <TextInput
         style={styles.input}
@@ -157,7 +250,7 @@ export default function ProductionPairing() {
         autoCorrect={false}
       />
       <Pressable style={styles.button} onPress={loadDevices}>
-        <Text style={styles.buttonText}>Load devices (try all tokens)</Text>
+        <Text style={styles.buttonText}>Load devices</Text>
       </Pressable>
       <View style={styles.deviceBox}>
         {devices.map((device) => (
@@ -178,9 +271,22 @@ export default function ProductionPairing() {
       </View>
       {pairedWith ? (
         <View style={styles.pairedBanner}>
-          <Text style={styles.pairedText}>
-            ● PAIRED with your real desktop — task UI lands in the next increment
+          <Text style={styles.pairedText}>● PAIRED — bootstrapping session…</Text>
+        </View>
+      ) : null}
+      {session ? (
+        <View style={styles.sessionBox}>
+          <Text style={styles.sectionTitle}>Session</Text>
+          <Text style={styles.sessionLine}>
+            bootstrap: {session.bootstrap ? "OK" : "—"}
           </Text>
+          {session.workspaces ? (
+            <Text style={styles.sessionLine}>
+              workspaces: {JSON.stringify(session.workspaces).slice(0, 400)}
+            </Text>
+          ) : (
+            <Text style={styles.sessionLine}>workspaces: requesting…</Text>
+          )}
         </View>
       ) : null}
       <ScrollView style={styles.logBox}>
@@ -190,14 +296,14 @@ export default function ProductionPairing() {
           </Text>
         ))}
       </ScrollView>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#0f1115", padding: 18, paddingTop: 54 },
-  title: { color: "#e8eaed", fontSize: 22, fontWeight: "700", marginBottom: 6 },
-  hint: { color: "#9aa0a6", fontSize: 11, marginBottom: 8 },
+  scroll: { flex: 1, backgroundColor: "#0f1115" },
+  container: { padding: 18, paddingTop: 54 },
+  title: { color: "#e8eaed", fontSize: 22, fontWeight: "700", marginBottom: 10 },
   input: {
     backgroundColor: "#1a1d24",
     color: "#e8eaed",
@@ -207,7 +313,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginBottom: 8,
   },
-  multiline: { height: 90, textAlignVertical: "top" },
   button: {
     backgroundColor: "#2563eb",
     borderRadius: 8,
@@ -235,6 +340,14 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   pairedText: { color: "#34d399", fontSize: 13, fontWeight: "600" },
-  logBox: { flex: 1 },
+  sessionBox: {
+    backgroundColor: "#161a22",
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 8,
+  },
+  sectionTitle: { color: "#e8eaed", fontSize: 14, fontWeight: "700", marginBottom: 6 },
+  sessionLine: { color: "#bdc1c6", fontSize: 11, fontFamily: "monospace", paddingVertical: 2 },
+  logBox: { minHeight: 120 },
   logLine: { color: "#bdc1c6", fontSize: 11, fontFamily: "monospace", paddingVertical: 2 },
 });
